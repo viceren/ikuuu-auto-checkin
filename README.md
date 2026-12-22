@@ -13,55 +13,7 @@ Cookie 失效时还支持**自动续期**：`auto_login.py` 用 Playwright 打�
 
 ## 使用方式
 
-### 方式一：半自动 Cookie 刷新 + 签到（推荐）
-
-1. **安装依赖**（含 Playwright 浏览器）：
-```bash
-pip install -r requirements.txt
-playwright install chromium
-```
-
-2. **配置账户**：在 `config.json` 中填入邮箱和密码：
-```json
-{
-  "email": "your@email.com",
-  "password": "your_password",
-  "cookie": ""
-}
-```
-
-3. **刷新 Cookie**（打开浏览器，手动过人机验证）：
-```bash
-python refresh_cookie.py
-```
-
-4. **运行签到**：
-```bash
-python checkin.py
-```
-
-### 方式二：纯手动获取 Cookie
-
-1. **获取 Cookie**：在浏览器登录 ikuuu（默认 `ikuuu.top`），打开开发者工具（F12）→ Application → Cookies → `ikuuu.top`，复制所有 Cookie 拼成字符串（格式：`key1=value1; key2=value2`）
-
-2. **配置 Cookie**：在 `config.json` 中填入 Cookie：
-```json
-{
-  "cookie": "email=xxx; session=xxx; ..."
-}
-```
-
-3. **安装依赖**：
-```bash
-pip install -r requirements.txt
-```
-
-4. **运行签到**：
-```bash
-python checkin.py
-```
-
-### 方式三：GitHub Actions 自动签到（推荐，支持 Cookie 自动续期）
+### GitHub Actions 自动签到（推荐，支持 Cookie 自动续期）
 
 1. **Fork 或推送**本仓库到 GitHub
 
@@ -98,143 +50,6 @@ python checkin.py
 > 配了 `GH_PAT` 才会把新 Cookie 写回 `IKUUU_COOKIE`，次日直接纯 Cookie 签到。
 >
 > 只配 `IKUUU_COOKIE` 时：行为与以前一致——纯 Cookie 签到，过期后在 Actions 里报失败。
-
-### 方式四：半自动刷新 + 自动回写 Secret（最省心）
-
-把"手动复制 Cookie 到 GitHub 配置页"那一步也省掉：本地刷新 Cookie 后，脚本自动调 GitHub API 把新 Cookie 写入 `IKUUU_COOKIE` Secret，CI 端下次签到自动生效。
-
-**一次性配置：**
-
-1. **创建 GitHub Token**：
-   - Classic PAT：勾选 `repo` scope
-   - 或 Fine-grained PAT：对本仓库授予 `Actions` (Read and write) 权限
-   - 在 https://github.com/settings/tokens 创建
-
-2. **设置环境变量**（不要写进 config.json 明文）：
-```bash
-# Windows CMD
-set GH_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
-
-# PowerShell
-$env:GH_TOKEN = "ghp_xxxxxxxxxxxxxxxxxxxx"
-
-# Linux/macOS
-export GH_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx
-```
-
-3. **配置 config.json**（仓库可由 git remote 自动推断，owner/repo 可省略）：
-```json
-{
-  "email": "your@email.com",
-  "github": {
-    "owner": "viceren",
-    "repo": "ikuuu-auto-checkin",
-    "token_env": "GH_TOKEN",
-    "auto_sync": false,
-    "secret_name": "IKUUU_COOKIE"
-  }
-}
-```
-
-> **安全建议**：密码**不要**写进 `config.json`（明文落盘）。改为设置环境变量：
-> ```bash
-> # Windows CMD
-> set IKUUU_PASSWORD=your_password
->
-> # PowerShell
-> $env:IKUUU_PASSWORD = "your_password"
->
-> # Linux/macOS
-> export IKUUU_PASSWORD=your_password
-> ```
-> 或者干脆不配密码——脚本会只填邮箱，密码由你在浏览器里手输。
-
-4. **先自检**（不启动浏览器、不消耗登录，验证 token 与权限是否真的就绪）：
-```bash
-python sync_secret.py --check
-```
-```
-========================================================
-   GitHub 回写链路预检
-========================================================
-
-  · 目标仓库: viceren/ikuuu-auto-checkin
-  · PyNaCl 依赖: 已安装
-  · Token 有效，仓库可访问 ✓
-  · 可读取 Actions 公钥（key_id=568250167242549743）✓
-  · 具备写入 Secret 的权限 ✓
-
-  ✓ GitHub 回写链路就绪
-========================================================
-```
-若 token 失效/权限不足，会明确指出原因（如 `Token 无效（401）`）并给出修复建议。
-这一步能避免"点完验证码才发现推不上去"。
-
-5. **运行刷新**：
-```bash
-python refresh_cookie.py
-```
-脚本会在**启动浏览器之前**先做一次链路预检，有问题时提前告警；
-登录成功后询问是否回写，确认后 Cookie 自动同步到 GitHub Secret。
-设置 `"auto_sync": true` 可跳过确认直接推送。
-
-6. **也可单独推送**已存在 config.json 中的 Cookie：
-```bash
-python sync_secret.py
-```
-
-### 方式五：本机运行（与 Actions 同一套自动登录能力）
-
-> 与 Actions 共用 `captcha_solver.py` + `gt4_word.py`，区别只是跑在本机。
-> ⚠️ 自动登录是**与站点风控对抗**，违反 ikuuu 服务条款，存在封号风险；仅用于账号所有者维护自己的签到。
-
-原理：Cookie 失效时，`checkin.py` 自动调 `auto_login.py` → Playwright 打开登录页 → 填表 → 触发极验 → 按题型求解：
-- **九宫格**（「选 N 个符合右图的图片」）：逐格截图，本地 CLIP 编码，在 9 格中找出最相似的 N 个；
-- **图标 / 文字点选**（「请在下图依次点击」）：下载大图与 3 个题目小图，文字题用滑窗 OCR 找目标字，图标点选题用多尺度多角度形状匹配定位；
-- 点完 3 个目标后再点「确定」，轮询校验结果；某题没解对就在同一页面点「刷新验证」换题继续，最多 6 轮。
-
-全程模拟人类鼠标轨迹，通过后登录拿新 Cookie，写回 `config.json`（本机）和 GitHub Secret（配好 `GH_TOKEN` 时）。
-若站点要求邮箱验证码（陌生 IP 触发），配置 `IKUUU_MAIL_AUTHCODE` 后由 `mail_code.py` 通过 IMAP 自动读取回填。
-
-**1. 下载视觉模型（约 85MB，只需一次）**
-
-```bash
-mkdir -p models
-curl -L -o models/clip_vit_b32_vision_int8.onnx \
-  https://hf-mirror.com/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model_int8.onnx
-```
-
-依赖：`pip install -r requirements.txt`（已含 onnxruntime、Pillow 与 rapidocr-onnxruntime）。
-
-**2. 提供账号密码（只走环境变量，不要写进 config.json）**
-
-```powershell
-[Environment]::SetEnvironmentVariable("IKUUU_EMAIL","you@example.com","User")
-[Environment]::SetEnvironmentVariable("IKUUU_PASSWORD","your_password","User")
-```
-
-**3. 自检**（不提交登录、不需要真实密码）：
-
-```bash
-python auto_login.py --dry-run
-```
-
-看到「极验已被自动解出」就说明链路通了。
-
-**4. 注册每日任务**（右键以管理员身份运行）：
-
-```bat
-install_task.bat
-```
-
-> 如果 CLIP 在**九宫格**上判断不准，可切换更强的 provider（可选；图标/文字点选由 `gt4_word.py` 处理，不走 VLM）：
-> - `IKUUU_VLM_PROVIDER=ollama` + `IKUUU_VLM_MODEL=qwen2.5vl:3b`（需装 Ollama，核显下较慢）
-> - `IKUUU_VLM_PROVIDER=openai` + `IKUUU_VLM_MODEL` / `IKUUU_VLM_BASE_URL` / `IKUUU_VLM_API_KEY`（任意 OpenAI 兼容端点）
-> - `IKUUU_VLM_PROVIDER=manual`（截图后终端输入编号，半自动兜底）
-
-之后每天 06:00 自动签到，日志在 `logs\checkin.log`。也可随时手动跑 `run_checkin.bat`。
-
-> 没有视觉模型时，可设 `IKUUU_VLM_PROVIDER=manual`：脚本截图后在终端等你输入格子编号，属于半自动兜底。
 
 ## 文件说明
 
@@ -282,7 +97,7 @@ A: 2026-04 起登录改为 **Geetest v4**，题型随机：九宫格语义点选
    点击 3 个目标再点「确定」。实测拦截点是站点策略「必须作答」（有头 Chrome + 真实 GPU + 人类轨迹也一律出题），
    所以只能解题、无法绕过。
    单题未通过时，脚本会在同一页面点「刷新验证」换题继续（最多 6 轮）；仍不行则换全新会话重试（最多 12 次）。
-   若 Actions 日志出现 `未读到验证码邮件` / `请配置 IKUUU_MAIL_AUTHCODE`，按方式三说明配置邮箱 IMAP 授权码；
+   若 Actions 日志出现 `未读到验证码邮件` / `请配置 IKUUU_MAIL_AUTHCODE`，按上方 Secrets 说明配置邮箱 IMAP 授权码；
    若提示 `极验图标/文字点选未通过`，属于识别误差，重跑一次即可（同一题型的识别率并非 100%，靠换题重试消化）。
    只想知道当前策略有没有变，跑 `python auto_login.py --dry-run` 即可。
 
