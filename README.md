@@ -2,9 +2,14 @@
 
 ## 原理
 
-核心签到使用 Cookie 直接向 `https://ikuuu.win/user/checkin` 发送 POST 请求完成，无需浏览器。
+核心签到使用 Cookie 直接向 `https://ikuuu.top/user/checkin` 发送 POST 请求完成，无需浏览器
+（域名会不定期更换，可用 `IKUUU_BASE_URL` 覆盖）。
 
 Cookie 可通过**半自动刷新工具**获取：脚本打开浏览器、自动填表，你手动过人机验证，登录后自动提取 Cookie。配置好 GitHub Token 后，刷新的 Cookie 会**自动回写到 GitHub Actions Secret**，CI 端无需手动更新。
+
+Cookie 失效时还支持**自动续期**：`auto_login.py` 用 Playwright 打开登录页，自动解出极验
+（九宫格 CLIP 视觉模型；图标 / 文字点选 RapidOCR + 形状匹配）并登录拿新 Cookie，本机与 GitHub Actions 共用。
+自动登录属于**与站点风控对抗**，违反 ikuuu 服务条款，存在封号风险；仅用于账号所有者维护自己的签到。
 
 ## 使用方式
 
@@ -37,7 +42,7 @@ python checkin.py
 
 ### 方式二：纯手动获取 Cookie
 
-1. **获取 Cookie**：在浏览器登录 ikuuu，打开开发者工具（F12）→ Application → Cookies → `ikuuu.win`，复制所有 Cookie 拼成字符串（格式：`key1=value1; key2=value2`）
+1. **获取 Cookie**：在浏览器登录 ikuuu（默认 `ikuuu.top`），打开开发者工具（F12）→ Application → Cookies → `ikuuu.top`，复制所有 Cookie 拼成字符串（格式：`key1=value1; key2=value2`）
 
 2. **配置 Cookie**：在 `config.json` 中填入 Cookie：
 ```json
@@ -65,29 +70,34 @@ python checkin.py
    | Secret | 必需 | 说明 |
    |--------|------|------|
    | `IKUUU_COOKIE` | 首次可空 | 浏览器登录后的完整 Cookie |
-   | `IKUUU_EMAIL` | 可选 | 账号邮箱 |
-   | `IKUUU_PASSWORD` | 可选 | 账号密码（与邮箱同时配置才启用自动登录） |
-   | `IKUUU_MAIL_AUTHCODE` | **Actions 上必需** | 邮箱 IMAP 授权码（见下方说明） |
+   | `IKUUU_EMAIL` | 自动登录推荐 | 账号邮箱 |
+   | `IKUUU_PASSWORD` | 自动登录推荐 | 账号密码（与邮箱同时配置才启用自动登录） |
+   | `IKUUU_MAIL_AUTHCODE` | 可选 | 邮箱 IMAP 授权码；站点要求邮箱验证码时必需（见下方说明） |
+   | `GH_PAT` | 可选（推荐） | Fine-grained PAT，本仓库 `Secrets: Read and write`；用于把新 Cookie 回写 `IKUUU_COOKIE` |
+
+   Variables（可选）：`IKUUU_BASE_URL`（域名变更时覆盖，默认 `https://ikuuu.top`）、`IKUUU_MAIL_HOST`（IMAP 服务器）。
 
 3. **启用 Actions**：仓库的 Actions 标签页 → 启用
 
 4. 之后每天北京时间 06:00 自动签到
 
-> **配了 `IKUUU_EMAIL` + `IKUUU_PASSWORD` 后**：Cookie 失效时 Actions 会用本地视觉模型
-> 自动过极验、重新登录，并把新 Cookie 回写到 `IKUUU_COOKIE` Secret —— 不再需要手动更新。
-> 首次运行会下载约 85MB 的模型（之后命中 Actions 缓存，不再重复下载）。
+> **配了 `IKUUU_EMAIL` + `IKUUU_PASSWORD` 后**：Cookie 失效时 Actions 会自动登录（Playwright + Chromium），
+> 解出极验拿到新 Cookie 并继续签到。极验题型随机：九宫格交给 CLIP 模型（约 85MB，首次运行下载，之后命中 Actions 缓存），
+> 图标 / 文字点选交给 `gt4_word.py`（RapidOCR + 形状匹配）；单题没解对会在同一页面点「刷新验证」换题继续
+> （每轮登录最多 6 题），仍失败则换全新会话重试（最多 12 次）。
 >
-> **Actions 上还必须配 `IKUUU_MAIL_AUTHCODE`**：iKuuu 自 2026-09 起，来自陌生 IP（Actions 的美国
-> IP 必然如此）的登录会向账号邮箱发送 **8 位验证码**，必须回填才能登录。脚本会用 IMAP 自动读取，
-> 需要你在邮箱设置里开启 IMAP 并生成**授权码**（QQ / 163 / 126 叫「授权码」，Gmail 叫「应用专用密码」，
-> **不是**邮箱登录密码）。收信邮箱默认与 `IKUUU_EMAIL` 相同，不同的话再加 `IKUUU_MAIL_USER`；
-> 常见邮箱会自动识别 IMAP 服务器，识别不到的用仓库 Variable `IKUUU_MAIL_HOST` 指定。
+> **`IKUUU_MAIL_AUTHCODE`（可选）**：iKuuu 自 2026-09 起，来自陌生 IP 的登录可能要求向账号邮箱发送
+> **8 位验证码**。若触发而未配置授权码，日志会明确提示 `请配置 IKUUU_MAIL_AUTHCODE`。配置后脚本用 IMAP
+> 自动读取并回填：需在邮箱设置里开启 IMAP 并生成**授权码**（QQ / 163 / 126 叫「授权码」，Gmail 叫「应用专用密码」，
+> **不是**邮箱登录密码）。收信邮箱默认与 `IKUUU_EMAIL` 相同，不同时再配 `IKUUU_MAIL_USER`（Secret）；
+> 常见邮箱自动识别 IMAP 服务器，识别不到用仓库 Variable `IKUUU_MAIL_HOST` 指定。
+> 2026-12-22 实测 Actions 登录未触发该步骤，可先不配。
 >
-> 只配 `IKUUU_COOKIE` 时，行为与以前完全一致：纯 Cookie 签到，过期后在 Actions 里报失败。
+> **`GH_PAT`（可选，推荐）**：Actions 内置的 `github.token` 无权调用 Secrets API，回写必报 403。
+> 不配 `GH_PAT` 时自动登录照常可用，但新 Cookie 只对当次运行有效，次日需重新自动登录（约 1–2 分钟）；
+> 配了 `GH_PAT` 才会把新 Cookie 写回 `IKUUU_COOKIE`，次日直接纯 Cookie 签到。
 >
-> 可选：再加一个 `GH_PAT` Secret（Fine-grained PAT，本仓库 `Secrets: Read and write` 权限）。
-> Actions 内置的 `github.token` 无权调用 Secrets API（会报 403），不配 `GH_PAT` 时自动登录拿到的新
-> Cookie 只用于当次运行，次日仍需重新自动登录；配了 `GH_PAT` 才会回写到 `IKUUU_COOKIE`。
+> 只配 `IKUUU_COOKIE` 时：行为与以前一致——纯 Cookie 签到，过期后在 Actions 里报失败。
 
 ### 方式四：半自动刷新 + 自动回写 Secret（最省心）
 
@@ -175,12 +185,16 @@ python sync_secret.py
 
 ### 方式五：本机运行（与 Actions 同一套自动登录能力）
 
-> 与 Actions 共用同一个 `captcha_solver.py`（CLIP 解九宫格），区别只是跑在本机。
+> 与 Actions 共用 `captcha_solver.py` + `gt4_word.py`，区别只是跑在本机。
 > ⚠️ 自动登录是**与站点风控对抗**，违反 ikuuu 服务条款，存在封号风险；仅用于账号所有者维护自己的签到。
 
-原理：Cookie 失效时，`checkin.py` 自动调 `auto_login.py` → Playwright 打开登录页 →
-`captcha_solver.py` 逐格截取九宫格 → 本地 CLIP 编码 → 在 9 格中找出彼此最相似的 3 个 →
-模拟人类轨迹点击 → 登录 → 新 Cookie 写回 `config.json` 并回写 GitHub Secret。
+原理：Cookie 失效时，`checkin.py` 自动调 `auto_login.py` → Playwright 打开登录页 → 填表 → 触发极验 → 按题型求解：
+- **九宫格**（「选 N 个符合右图的图片」）：逐格截图，本地 CLIP 编码，在 9 格中找出最相似的 N 个；
+- **图标 / 文字点选**（「请在下图依次点击」）：下载大图与 3 个题目小图，文字题用滑窗 OCR 找目标字，图标点选题用多尺度多角度形状匹配定位；
+- 点完 3 个目标后再点「确定」，轮询校验结果；某题没解对就在同一页面点「刷新验证」换题继续，最多 6 轮。
+
+全程模拟人类鼠标轨迹，通过后登录拿新 Cookie，写回 `config.json`（本机）和 GitHub Secret（配好 `GH_TOKEN` 时）。
+若站点要求邮箱验证码（陌生 IP 触发），配置 `IKUUU_MAIL_AUTHCODE` 后由 `mail_code.py` 通过 IMAP 自动读取回填。
 
 **1. 下载视觉模型（约 85MB，只需一次）**
 
@@ -190,7 +204,7 @@ curl -L -o models/clip_vit_b32_vision_int8.onnx \
   https://hf-mirror.com/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model_int8.onnx
 ```
 
-依赖：`pip install -r requirements.txt`（已含 onnxruntime 与 Pillow）。
+依赖：`pip install -r requirements.txt`（已含 onnxruntime、Pillow 与 rapidocr-onnxruntime）。
 
 **2. 提供账号密码（只走环境变量，不要写进 config.json）**
 
@@ -213,7 +227,7 @@ python auto_login.py --dry-run
 install_task.bat
 ```
 
-> 如果 CLIP 在某个题型上判断不准，可切换更强的 provider（可选）：
+> 如果 CLIP 在**九宫格**上判断不准，可切换更强的 provider（可选；图标/文字点选由 `gt4_word.py` 处理，不走 VLM）：
 > - `IKUUU_VLM_PROVIDER=ollama` + `IKUUU_VLM_MODEL=qwen2.5vl:3b`（需装 Ollama，核显下较慢）
 > - `IKUUU_VLM_PROVIDER=openai` + `IKUUU_VLM_MODEL` / `IKUUU_VLM_BASE_URL` / `IKUUU_VLM_API_KEY`（任意 OpenAI 兼容端点）
 > - `IKUUU_VLM_PROVIDER=manual`（截图后终端输入编号，半自动兜底）
@@ -226,13 +240,13 @@ install_task.bat
 
 | 文件 | 说明 |
 |------|------|
-| `checkin.py` | 签到主程序（纯 Cookie 签到） |
+| `checkin.py` | 签到主程序（Cookie 签到；Cookie 失效时调用 `auto_login` 自动续期） |
 | `refresh_cookie.py` | 半自动 Cookie 刷新工具（Playwright，需手动过人机验证；登录后可自动回写 GitHub Secret） |
 | `sync_secret.py` | GitHub Actions Secret 回写工具（用 PyNaCl 加密后通过 REST API 推送） |
 | `find_domain.py` | 域名探测工具（域名变更时用真实浏览器解析发布页，实测可达性并推荐可用域名） |
 | `auto_login.py` | 自动登录（Playwright + 极验解题）。Cookie 失效时由 `checkin.py` 调用；`--dry-run` 可自检极验能否被解出 |
-| `captcha_solver.py` | 极验 v4 解题器：题型检测 / 九宫格 CLIP 匹配 / 图标、文字点选（交 `gt4_word.py`）/ 人类轨迹点击 |
-| `gt4_word.py` | 图标点选 / 文字点选求解（OCR 定位 + 多尺度多角度形状匹配） |
+| `captcha_solver.py` | 极验 v4 解题器：题型检测 / 九宫格 CLIP 匹配 / 图标、文字点选（交 `gt4_word.py`）/ 校验轮询 / 页内刷新换题 / 人类轨迹点击 |
+| `gt4_word.py` | 图标点选 / 文字点选求解（文字题滑窗 OCR 定位目标字；图标点选题多尺度多角度形状匹配） |
 | `mail_code.py` | 通过 IMAP 读取 iKuuu 登录验证码（陌生 IP 登录触发） |
 | `run_checkin.bat` | 本机签到入口（写日志到 `logs\checkin.log`），供计划任务调用 |
 | `install_task.bat` | 注册 Windows 计划任务（每天 06:00，管理员运行） |
@@ -255,22 +269,29 @@ A: 大概率是**域名变更**——ikuuu 会不定期更换域名，旧域名�
 A: 说明今天已经签到成功，无需重复操作。
 
 **Q: 提示 Cookie 已失效怎么办？**
-A: 重新运行 `python refresh_cookie.py` 刷新；若已配置 GH_TOKEN，新 Cookie 会自动回写到 GitHub Secret，CI 下次签到自动生效。若未配置，需手动更新 `config.json` 或 GitHub Secrets 中的 `IKUUU_COOKIE`。
+A: 本地：重新运行 `python refresh_cookie.py` 刷新；若已配置 GH_TOKEN，新 Cookie 会自动回写到 GitHub Secret。
+   Actions：配置了 `IKUUU_EMAIL` / `IKUUU_PASSWORD` 时会在 Cookie 失效当天自动登录续期；未配置或自动登录失败时，
+   需手动更新 `config.json` 或 GitHub Secrets 中的 `IKUUU_COOKIE`。
 
 **Q: 如何获取 Cookie？**
-A: 浏览器登录 ikuuu → F12 打开开发者工具 → Application（应用）标签 → 左侧 Cookies → `ikuuu.win` → 选中所有条目，拼成 `name1=value1; name2=value2` 格式的字符串。
+A: 浏览器登录 ikuuu → F12 打开开发者工具 → Application（应用）标签 → 左侧 Cookies → `ikuuu.top` → 选中所有条目，拼成 `name1=value1; name2=value2` 格式的字符串。
 
-**Q: 为什么 GitHub Actions 里不做完全自动登录？**
-A: 云端不行。ikuuu 自 2026-04 起登录改用 **Geetest v4**（九宫格语义点选 / 文字点选，题型随机），
-   实测**有头 + 真实 Chrome + 真实 GPU + 人类鼠标轨迹**也一律出题——拦截点是站点策略「必须作答」，
-   不是浏览器指纹，所以 xvfb、stealth、UA 对齐这些方向都不必再试；Actions 的数据中心 IP 只会更严。
-   此外 Actions 也跑不动视觉模型。
-   想无人值守只能用**方式五（本机 VLM 解题）**：本机住宅 IP + 本地视觉模型，代价是违反站点 ToS、有封号风险。
+**Q: Actions 自动登录是怎么解极验的？失败怎么办？**
+A: 2026-04 起登录改为 **Geetest v4**，题型随机：九宫格语义点选（「选 N 个符合右图的图片」）、图标点选、文字点选
+   （后两者都是「请在下图依次点击」）。CLIP 视觉模型只解九宫格；图标/文字点选由 `gt4_word.py` 用滑窗 OCR / 形状匹配定位后
+   点击 3 个目标再点「确定」。实测拦截点是站点策略「必须作答」（有头 Chrome + 真实 GPU + 人类轨迹也一律出题），
+   所以只能解题、无法绕过。
+   单题未通过时，脚本会在同一页面点「刷新验证」换题继续（最多 6 轮）；仍不行则换全新会话重试（最多 12 次）。
+   若 Actions 日志出现 `未读到验证码邮件` / `请配置 IKUUU_MAIL_AUTHCODE`，按方式三说明配置邮箱 IMAP 授权码；
+   若提示 `极验图标/文字点选未通过`，属于识别误差，重跑一次即可（同一题型的识别率并非 100%，靠换题重试消化）。
    只想知道当前策略有没有变，跑 `python auto_login.py --dry-run` 即可。
-   若站点策略日后放宽，它会直接报出放行。
-   真要无人值守，只剩付费打码平台一条路（约 $0.0016/次，见 `FEASIBILITY_ASSESSMENT.md`），且违反站点 ToS。
-   **现阶段最务实的仍是：本地半自动刷新 + Secret 回写。**
+
+**Q: Actions 日志报 `回写 GitHub Secret 失败 … HTTP 403` 或 `未回写 GitHub Secret：Actions 内置 token 无 Secrets 写权限`？**
+A: Actions 内置的 `github.token` 不能调用 Secrets API，属预期行为。在仓库新增 Secret `GH_PAT`
+   （Fine-grained PAT，本仓库 `Secrets: Read and write` 权限），工作流会优先使用它回写 `IKUUU_COOKIE`；
+   不配也不影响签到，只是每天会重新自动登录一次。
 
 **Q: GitHub Token 权限报错？**
-A: 写入 Actions Secret 需要对仓库有写入权限。Classic PAT 至少勾选 `repo`；Fine-grained PAT 需授予 `Actions` (Read and write)。若仓库是 fork 来的，还需在 fork 仓库 Settings → Actions → General 开启 workflow 权限。
+A: 写入 Actions Secret 需要对仓库有写入权限。Classic PAT 至少勾选 `repo`；Fine-grained PAT 需授予 `Actions` (Read and write)
+   （或 `Secrets: Read and write`，用于 Actions 内的 `GH_PAT`）。若仓库是 fork 来的，还需在 fork 仓库 Settings → Actions → General 开启 workflow 权限。
 
