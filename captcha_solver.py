@@ -662,6 +662,23 @@ async def click_human(page, tx: float, ty: float) -> None:
 # ═══════════════════════════════════════════════════════════
 
 
+async def _wait_verdict(page, timeout: float = 8.0) -> bool:
+    """等待极验校验结果：isReady 变为 true 返回 True；界面提示"验证失败"则立即 False。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if (await detect(page)).ready:
+            return True
+        try:
+            tips = (await page.locator(".geetest_result_tips").first.inner_text()).strip()
+        except Exception:  # noqa: BLE001
+            tips = ""
+        if "失败" in tips:
+            return False
+        await asyncio.sleep(0.4)
+    return (await detect(page)).ready
+
+
 async def _solve_icon_word(page, ch: Challenge) -> tuple[bool, str]:
     """icon / word 题型：用 gt4_word（RapidOCR + 多尺度多角度形状匹配）求解并点击。
 
@@ -731,32 +748,66 @@ async def _solve_icon_word(page, ch: Challenge) -> tuple[bool, str]:
         sb = None
     if sb and sb.get("width"):
         await click_human(page, sb["x"] + sb["width"] / 2, sb["y"] + sb["height"] / 2)
-    await asyncio.sleep(2.5)
-    if (await detect(page)).ready:
+    if await _wait_verdict(page):
         return True, "icon/word 一轮通过"
     return False, "TEXT_CHALLENGE"
+
+
+async def _restart_challenge(page) -> bool:
+    """答错后换一道题：弹窗还开着就点「刷新验证」，已收起就点「点我开始验证」。
+
+    实测同一页面内点刷新会直接换一道新题（可能是九宫格/图标/文字任意题型），
+    不用重启浏览器，比整轮重新登录快一个数量级。
+    """
+    try:
+        win = page.locator(".geetest_window")
+        win_open = await win.count() > 0 and await win.first.is_visible()
+    except Exception:  # noqa: BLE001
+        win_open = False
+    order = ((".geetest_refresh", ".geetest_btn_click") if win_open
+             else (".geetest_btn_click", ".geetest_refresh"))
+    for sel in order:
+        try:
+            loc = page.locator(sel)
+            if not await loc.count() or not await loc.first.is_visible():
+                continue
+            box = await loc.first.bounding_box()
+            if not box or box["width"] < 2:
+                continue
+            await click_human(page, box["x"] + box["width"] / 2,
+                              box["y"] + box["height"] / 2)
+            await asyncio.sleep(1.2)
+            return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
 
 
 async def solve_challenge(page, provider: VLMProvider,
                           max_rounds: int = SOLVE_ROUNDS) -> tuple[bool, str]:
     """在已触发极验的页面上解题，直到 isReady 或失败。
 
+    每轮面对一道题：九宫格交 CLIP，图标/文字点选交 gt4_word；
+    未通过就点「刷新验证」在同一页面里换一道题继续，不必重开浏览器。
+
     Returns:
         (是否通过, 说明)
     """
     SCREENSHOT_DIR.mkdir(exist_ok=True)
     # 先快速判一次题型：图标点选 / 文字点选（都归为 text）走 gt4_word；
-    # 九宫格走 CLIP；其他不支持的类型直接让上层换会话重试。
+    # 九宫格走 CLIP。
     first = await detect(page)
     if first.kind == "text":
         ok, msg = await _solve_icon_word(page, first)
         if ok:
             return True, msg
-        logger.info("icon/word 求解未通过（%s），换会话重试", msg)
-        return False, "TEXT_CHALLENGE"
-    # 九宫格出题后有展开动画，元素 bbox 在 2~3 秒后才稳定（实测 2.5s 后完全正常）。
-    # 过早读取会拿到 bbox=0，导致点击落到左上角。
-    await asyncio.sleep(2.5)
+        logger.info("icon/word 求解未通过（%s），换题重试", msg)
+        await _restart_challenge(page)
+        await asyncio.sleep(0.8)
+    else:
+        # 九宫格出题后有展开动画，元素 bbox 在 2~3 秒后才稳定（实测 2.5s 后完全正常）。
+        # 过早读取会拿到 bbox=0，导致点击落到左上角。
+        await asyncio.sleep(2.5)
     last_msg = "未检测到题目"
 
     for rnd in range(1, max_rounds + 1):
@@ -764,8 +815,23 @@ async def solve_challenge(page, provider: VLMProvider,
         if ch.ready:
             return True, f"极验已放行（第 {rnd} 轮前）"
         if ch.kind == "unknown":
+            # 弹窗可能已因上一轮失败被收起：重新触发一次出题
+            await _restart_challenge(page)
             await asyncio.sleep(1.5)
-            continue
+            ch = await detect(page)
+            if ch.ready:
+                return True, f"极验已放行（第 {rnd} 轮重开）"
+            if ch.kind == "text":
+                ok, msg = await _solve_icon_word(page, ch)
+                if ok:
+                    return True, f"第 {rnd} 轮通过（{msg}）"
+                logger.info("第 %d 轮：icon/word 求解未通过（%s），换题重试", rnd, msg)
+                last_msg = f"第 {rnd} 轮 icon/word 未通过（{msg}）"
+                await _restart_challenge(page)
+                await asyncio.sleep(0.8)
+                continue
+            if ch.kind == "unknown":
+                continue
 
         # 出题动画期间 .geetest_item 可能还没完成布局（bbox 全 0），等它稳定
         if ch.kind == "nine":
@@ -794,6 +860,9 @@ async def solve_challenge(page, provider: VLMProvider,
                 else:
                     last_msg = f"第 {rnd} 轮九宫格布局异常（格子尺寸无效）"
                     logger.warning(last_msg)
+                    # 答错两轮后组件常被重置（items 仍在 DOM 但尺寸归零），
+                    # 重新点一次「点我开始验证」拿新题，否则后面几轮全是空转。
+                    await _restart_challenge(page)
                     continue
 
         shot = str(SCREENSHOT_DIR / f"challenge_r{rnd}_{int(time.time())}.png")
@@ -833,22 +902,26 @@ async def solve_challenge(page, provider: VLMProvider,
                 cx, cy = ch.items[idx].center
                 await click_human(page, cx, cy)
                 await asyncio.sleep(random.uniform(0.35, 0.8))
-            await asyncio.sleep(2.5)
 
-            after = await detect(page)
-            if after.ready:
+            if await _wait_verdict(page):
                 return True, f"第 {rnd} 轮通过（九宫格，选 {picks}）"
+            after = await detect(page)
             last_msg = f"第 {rnd} 轮点击后仍未通过（题干={after.question!r}）"
             logger.warning(last_msg)
+            if rnd < max_rounds:
+                await _restart_challenge(page)
+                await asyncio.sleep(0.8)
 
         elif ch.kind == "text":
-            # 图标点选 / 文字点选：交给 gt4_word 求解；解不出就返回可重试标记，
-            # 上层换一个全新会话再试（题型每次随机，可能换成九宫格）。
+            # 图标点选 / 文字点选：交给 gt4_word 求解；解不出就换一道题再试
             ok, msg = await _solve_icon_word(page, ch)
             if ok:
                 return True, f"第 {rnd} 轮通过（{msg}）"
-            logger.info("第 %d 轮：icon/word 求解未通过（%s），换会话重试", rnd, msg)
-            return False, "TEXT_CHALLENGE"
+            logger.info("第 %d 轮：icon/word 求解未通过（%s），换题重试", rnd, msg)
+            last_msg = f"第 {rnd} 轮 icon/word 未通过（{msg}）"
+            if rnd < max_rounds:
+                await _restart_challenge(page)
+                await asyncio.sleep(0.8)
 
         elif ch.kind == "slide":
             return False, "遇到滑块题型，本模块未实现（请手动刷新 Cookie）"

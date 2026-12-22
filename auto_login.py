@@ -292,7 +292,7 @@ async def _pass_geetest(page, provider, timeout: float = GEETEST_TIMEOUT) -> str
                     return msg
                 if msg == "TEXT_CHALLENGE":
                     raise LoginFailed(
-                        "遇到图标点选/文字点选题型（CLIP 仅支持九宫格），换会话重试",
+                        "极验图标/文字点选未通过，换会话重试",
                         retryable=True,
                     )
                 # 未解出/未检测到题目都可能是瞬时状态（弹窗过渡、题型被识别错），

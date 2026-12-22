@@ -63,23 +63,33 @@ def prompt_glyph(raw, target_h=GLYPH_HEIGHT):
 
 
 def prompt_text(raw):
-    """题目小图铺白底放大后 OCR，返回识别到的文字。"""
-    img = decode_image(raw, cv2.IMREAD_UNCHANGED)
-    if img is None:
+    """题目小图铺白底放大后识别，返回识别到的文字（仅用识别模型，不跑检测）。"""
+    rgb = _composite_rgb(raw, 4)
+    if rgb is None:
         return ''
-    if img.ndim == 3 and img.shape[2] == 4:
-        alpha = img[:, :, 3:4].astype(np.float32) / 255.0
-        rgb = (img[:, :, :3].astype(np.float32) * alpha + 255 * (1 - alpha)).astype(np.uint8)
-    else:
-        rgb = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-    big = cv2.resize(rgb, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
-    ok, buf = cv2.imencode('.png', big)
-    if not ok:
+    try:
+        result, _ = engine().text_recognizer([rgb])
+    except Exception:  # noqa: BLE001
         return ''
-    result, _ = engine()(buf.tobytes())
     if not result:
         return ''
-    return ''.join(item[1] for item in result).strip()
+    text, _score = result[0]
+    return (text or '').strip()
+
+
+def _composite_rgb(raw, upscale=1):
+    """解码 PNG（含 alpha 透明底），合成白底并可选放大。"""
+    img = decode_image(raw, cv2.IMREAD_UNCHANGED)
+    if img is None:
+        return None
+    if img.ndim == 3 and img.shape[2] == 4:
+        alpha = img[:, :, 3:4].astype(np.float32) / 255.0
+        rgb = (img[:, :, :3].astype(np.float32) * alpha + 255.0 * (1 - alpha)).astype(np.uint8)
+    else:
+        rgb = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    if upscale != 1:
+        rgb = cv2.resize(rgb, None, fx=upscale, fy=upscale, interpolation=cv2.INTER_CUBIC)
+    return rgb
 
 
 def foreground_maps(img):
@@ -157,22 +167,151 @@ def _text_regions(img, raw):
     return regions
 
 
+CHAR_SCAN_WIN = 56
+CHAR_SCAN_STRIDE = 12
+
+
+def scan_char_positions(img, target_chars):
+    """滑窗 OCR：找出主图里每个题字出现的位置，返回 {字: [(score, cx, cy), ...]}。"""
+    height, width = img.shape[:2]
+    win, stride = CHAR_SCAN_WIN, CHAR_SCAN_STRIDE
+    crops, positions = [], []
+    for cy in range(win // 2, height - win // 2 + 1, stride):
+        for cx in range(win // 2, width - win // 2 + 1, stride):
+            crop = img[cy - win // 2:cy - win // 2 + win, cx - win // 2:cx - win // 2 + win]
+            crops.append(cv2.resize(crop, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC))
+            positions.append((cx, cy))
+    hits: dict[str, list] = {c: [] for c in target_chars}
+    batch = 32
+    for start in range(0, len(crops), batch):
+        try:
+            result, _ = engine().text_recognizer(crops[start:start + batch])
+        except Exception:  # noqa: BLE001
+            break
+        for item, (cx, cy) in zip(result or [], positions[start:start + batch]):
+            if not item:
+                continue
+            text, score = str(item[0] or '').strip(), float(item[1])
+            if score < 0.15 or not text:
+                continue
+            for target in target_chars:
+                if target in text:
+                    hits[target].append((score, float(cx), float(cy)))
+    return hits
+
+
+def _pick_cluster(entries, radius=22.0):
+    """把同一位置附近的命中窗口聚成一个中心点（按置信度加权）。"""
+    if not entries:
+        return None
+    entries = sorted(entries, key=lambda e: -e[0])
+    anchor = entries[0]
+    near = [e for e in entries if math.hypot(e[1] - anchor[1], e[2] - anchor[2]) <= radius]
+    total = sum(e[0] for e in near) or 1.0
+    return (sum(e[1] * e[0] for e in near) / total,
+            sum(e[2] * e[0] for e in near) / total)
+
+
+def _ocr_crop(img, cx, cy, angles, win=64):
+    """裁出候选位置附近的小块，按若干角度旋转后 OCR，返回 [(text, score), ...]。"""
+    height, width = img.shape[:2]
+    half = win // 2
+    x1 = max(0, int(round(cx)) - half)
+    y1 = max(0, int(round(cy)) - half)
+    crop = img[y1:min(height, y1 + win), x1:min(width, x1 + win)]
+    if crop.size == 0:
+        return []
+    crops = []
+    for angle in angles:
+        if not angle:
+            rot = crop
+        else:
+            h, w = crop.shape[:2]
+            matrix = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), float(angle), 1.0)
+            rot = cv2.warpAffine(crop, matrix, (w, h), borderMode=cv2.BORDER_REPLICATE)
+        crops.append(cv2.resize(rot, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC))
+    try:
+        result, _ = engine().text_recognizer(crops)
+    except Exception:  # noqa: BLE001
+        return []
+    return [(str(text or '').strip(), float(score)) for text, score in (result or [])]
+
+
+def _solve_word(img, targets, verbose=False):
+    """文字点选：滑窗 OCR 定位目标字；漏检的再用形状匹配 + 旋转 OCR 验证。"""
+    height, width = img.shape[:2]
+    wanted = sorted({t['text'] for t in targets if t['text']})
+    hits = scan_char_positions(img, wanted) if wanted else {}
+
+    centers: list[tuple[float, float]] = []
+    # 1) OCR 直接定位
+    for target in targets:
+        if not target['text']:
+            continue
+        pos = _pick_cluster(hits.get(target['text']) or [])
+        if pos and all(math.hypot(pos[0] - px, pos[1] - py) > 20 for px, py in centers):
+            target['pos'] = pos
+            target['src'] = 'ocr'
+            centers.append(pos)
+
+    # 2) 形状匹配兜底（旋转字 OCR 容易漏检）
+    maps = None
+    for target in targets:
+        if target['pos'] is not None:
+            continue
+        if maps is None:
+            maps = foreground_maps(img)
+        candidates = region_candidates(
+            maps, target['glyph'], img.shape, (0, 0, width, height), topk=10,
+        )
+        chosen = None
+        for cand in candidates:
+            if any(math.hypot(cand['cx'] - px, cand['cy'] - py) < 20 for px, py in centers):
+                continue
+            if target['text']:
+                angles = (0.0, -cand['angle'], cand['angle'],
+                          cand['angle'] - 20, cand['angle'] + 20)
+                verified = any(
+                    target['text'] in text and score > 0.15
+                    for text, score in _ocr_crop(img, cand['cx'], cand['cy'], angles)
+                )
+                if not verified:
+                    continue
+            chosen = cand
+            break
+        if chosen is None:
+            for cand in candidates:  # 最后兜底：不与已选位置重叠的最高分候选
+                if not any(math.hypot(cand['cx'] - px, cand['cy'] - py) < 20 for px, py in centers):
+                    chosen = cand
+                    break
+        if chosen is None:
+            continue
+        target['pos'] = (chosen['cx'], chosen['cy'])
+        target['src'] = 'shape'
+        if verbose:
+            print('    题目字=%s 位置=(%d,%d) 得分=%.3f 来源=%s' % (
+                target['text'] or '?', chosen['cx'], chosen['cy'], chosen['score'], target['src']))
+        centers.append(target['pos'])
+
+    points = []
+    for index, target in enumerate(targets):
+        if target['pos'] is None:
+            raise ValueError('第 %d 个题目字没有匹配到候选位置' % (index + 1))
+        points.append([target['pos'][0] / width * 10000.0,
+                       target['pos'][1] / height * 10000.0])
+    return points
+
+
 def solve_from_bytes(main_raw, prompt_raws, verbose=False, mode='word'):
     """返回 [[x, y], ...]，坐标已归一化到 0~10000，顺序与题目一致。
 
-    mode='word'：主图是散落的中文字，用 RapidOCR 定位文字区域并按文字约束搜索；
-    mode='icon'：主图是彩噪背景上的线框图标，没有文字，直接全图搜索。
+    mode='word'：主图是散落的中文字，用 RapidOCR 滑窗识别目标字并定位；
+    mode='icon'：主图是彩噪背景上的线框图标，没有文字，多尺度多角度形状匹配。
     """
     img = decode_image(main_raw)
     if img is None:
         raise ValueError('主图解码失败')
     height, width = img.shape[:2]
-    maps = foreground_maps(img)
-
-    if mode == 'icon':
-        regions = [{'rect': (0, 0, width, height), 'text': '', 'score': 1.0}]
-    else:
-        regions = _text_regions(img, main_raw)
 
     targets = []
     for raw in prompt_raws:
@@ -180,17 +319,20 @@ def solve_from_bytes(main_raw, prompt_raws, verbose=False, mode='word'):
         if glyph is None:
             raise ValueError('题目图解码失败')
         text = '' if mode == 'icon' else prompt_text(raw)
-        targets.append({'text': text, 'glyph': glyph, 'candidates': []})
+        targets.append({'text': text, 'glyph': glyph, 'pos': None, 'src': ''})
+
+    if mode == 'word':
+        return _solve_word(img, targets, verbose=verbose)
+
+    maps = foreground_maps(img)
+    regions = [{'rect': (0, 0, width, height), 'text': '', 'score': 1.0}]
 
     for target in targets:
         candidates = []
         for region in regions:
-            pad = 12
             x1, y1, x2, y2 = region['rect']
-            rect = (max(0, x1 - pad), max(0, y1 - pad), min(width, x2 + pad), min(height, y2 + pad))
-            # 文字能对上的区域权重更高；对不上也保留，因为主图 OCR 不一定认得出
-            weight = 1.0 if (target['text'] and target['text'] in region['text']) else 0.85
-            for candidate in region_candidates(maps, target['glyph'], img.shape, rect):
+            weight = 1.0
+            for candidate in region_candidates(maps, target['glyph'], img.shape, (x1, y1, x2, y2)):
                 item = dict(candidate)
                 item['score'] *= weight
                 candidates.append(item)
