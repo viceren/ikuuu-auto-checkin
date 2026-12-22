@@ -67,14 +67,21 @@ python checkin.py
    | `IKUUU_COOKIE` | 首次可空 | 浏览器登录后的完整 Cookie |
    | `IKUUU_EMAIL` | 可选 | 账号邮箱 |
    | `IKUUU_PASSWORD` | 可选 | 账号密码（与邮箱同时配置才启用自动登录） |
+   | `IKUUU_MAIL_AUTHCODE` | **Actions 上必需** | 邮箱 IMAP 授权码（见下方说明） |
 
 3. **启用 Actions**：仓库的 Actions 标签页 → 启用
 
 4. 之后每天北京时间 06:00 自动签到
 
-> **配了 `IKUUU_EMAIL` + `IKUUU_PASSWORD` 后**：Cookie 失效时 Actions 会用 CLIP 视觉模型
+> **配了 `IKUUU_EMAIL` + `IKUUU_PASSWORD` 后**：Cookie 失效时 Actions 会用本地视觉模型
 > 自动过极验、重新登录，并把新 Cookie 回写到 `IKUUU_COOKIE` Secret —— 不再需要手动更新。
 > 首次运行会下载约 85MB 的模型（之后命中 Actions 缓存，不再重复下载）。
+>
+> **Actions 上还必须配 `IKUUU_MAIL_AUTHCODE`**：iKuuu 自 2026-09 起，来自陌生 IP（Actions 的美国
+> IP 必然如此）的登录会向账号邮箱发送 **8 位验证码**，必须回填才能登录。脚本会用 IMAP 自动读取，
+> 需要你在邮箱设置里开启 IMAP 并生成**授权码**（QQ / 163 / 126 叫「授权码」，Gmail 叫「应用专用密码」，
+> **不是**邮箱登录密码）。收信邮箱默认与 `IKUUU_EMAIL` 相同，不同的话再加 `IKUUU_MAIL_USER`；
+> 常见邮箱会自动识别 IMAP 服务器，识别不到的用仓库 Variable `IKUUU_MAIL_HOST` 指定。
 >
 > 只配 `IKUUU_COOKIE` 时，行为与以前完全一致：纯 Cookie 签到，过期后在 Actions 里报失败。
 
@@ -220,7 +227,9 @@ install_task.bat
 | `sync_secret.py` | GitHub Actions Secret 回写工具（用 PyNaCl 加密后通过 REST API 推送） |
 | `find_domain.py` | 域名探测工具（域名变更时用真实浏览器解析发布页，实测可达性并推荐可用域名） |
 | `auto_login.py` | 自动登录（Playwright + 极验解题）。Cookie 失效时由 `checkin.py` 调用；`--dry-run` 可自检极验能否被解出 |
-| `captcha_solver.py` | 极验 v4 解题器：题型检测 / 九宫格拼图 / VLM 识别 / 人类轨迹点击（VLM 可插拔：Ollama / OpenAI 兼容 / 人工） |
+| `captcha_solver.py` | 极验 v4 解题器：题型检测 / 九宫格 CLIP 匹配 / 图标、文字点选（交 `gt4_word.py`）/ 人类轨迹点击 |
+| `gt4_word.py` | 图标点选 / 文字点选求解（OCR 定位 + 多尺度多角度形状匹配） |
+| `mail_code.py` | 通过 IMAP 读取 iKuuu 登录验证码（陌生 IP 登录触发） |
 | `run_checkin.bat` | 本机签到入口（写日志到 `logs\checkin.log`），供计划任务调用 |
 | `install_task.bat` | 注册 Windows 计划任务（每天 06:00，管理员运行） |
 | `config.json` | 本地配置文件（已加入 .gitignore，存账户/Cookie） |

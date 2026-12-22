@@ -8,8 +8,10 @@ ikuuu 极验 v4 解题器 — 题型检测 / 视觉识别 / 人类轨迹点击
 
 支持范围
 --------
-- ✅ 九宫格语义点选（``选 3 个符合右图的图片``）：本模块的主力题型，实测可一轮通过。
-- ⚠️ 文字点选（``请在下图依次点击``）：靠 VLM 给出归一化坐标，精度有限；失败会明确报错。
+- ✅ 九宫格语义点选（``选 3 个符合右图的图片``）：CLIP 视觉模型 + 聚类/示例图匹配。
+- ✅ 图标点选（题干是 3 个线稿小图标）：``gt4_word`` 多尺度多角度形状匹配，实测可一轮通过。
+- ⚠️ 文字点选（题干是 3 个汉字）：``gt4_word`` 依赖 RapidOCR 定位主图文字，识别不到时
+  返回 ``TEXT_CHALLENGE`` 让上层换会话重试（题型随机，重试可能换成九宫格/图标题）。
 - ❌ 滑块：未实现（ikuuu 上暂未观察到）。
 
 VLM 可插拔（环境变量）
@@ -75,6 +77,13 @@ GEETEST_STATE_JS = """() => {
     }
     const win = document.querySelector('.geetest_window');
     const wr = win ? win.getBoundingClientRect() : null;
+    // icon / word 题型：大图（.geetest_bg 背景图）+ 3 个题目小图
+    const bgEl = document.querySelector('.geetest_bg');
+    const bgCss = bgEl ? (getComputedStyle(bgEl).backgroundImage || '') : '';
+    const bgM = bgCss.match(/url\\(["']?(.*?)["']?\\)/);
+    const bg_url = bgM ? bgM[1] : '';
+    const bgr = bgEl ? bgEl.getBoundingClientRect() : null;
+    const ques_urls = [...document.querySelectorAll('.geetest_ques_tips img')].map(e => e.src);
     return {
         ready: typeof C.isReady === 'function' ? !!C.isReady() : false,
         window: vis('.geetest_window'),
@@ -83,6 +92,10 @@ GEETEST_STATE_JS = """() => {
         slide: vis('.geetest_slice_bg') || vis('.geetest_arrow'),
         items: items,
         item_urls: item_urls,
+        bg_url: bg_url,
+        bg_box: bgr ? {x: Math.round(bgr.x), y: Math.round(bgr.y),
+                       w: Math.round(bgr.width), h: Math.round(bgr.height)} : null,
+        ques_urls: ques_urls,
         window_box: wr ? {x: Math.round(wr.x), y: Math.round(wr.y),
                           w: Math.round(wr.width), h: Math.round(wr.height)} : null,
     };
@@ -94,7 +107,7 @@ CLIP_MODEL_PATH = (Path(__file__).resolve().parent / "models"
 CLIP_FALLBACK_MODEL_PATH = (Path(__file__).resolve().parent / "models"
                             / "mobileclip_s0_vision_int8.onnx")
 GRID_PICKS = 3          # 九宫格要求选几个（题干含"选 N 个"时以题干为准）
-SOLVE_ROUNDS = 4        # 最多几轮（极验可能连续出题）
+SOLVE_ROUNDS = 6        # 最多几轮（极验可能连续出题；九宫格靠多轮兜底）
 
 
 # ═══════════════════════════════════════════════════════════
@@ -123,6 +136,9 @@ class Challenge:
     items: list[Item] = field(default_factory=list)
     item_urls: list[str] = field(default_factory=list)
     window_box: Optional[dict] = None
+    bg_url: str = ""                          # icon/word：大图 URL（/icon/ 或 /word/）
+    bg_box: Optional[dict] = None             # 大图在页面上的显示区域
+    ques_urls: list[str] = field(default_factory=list)  # icon/word：3 个题目小图 URL
 
 
 def _kind_of(state: dict) -> str:
@@ -147,6 +163,9 @@ async def detect(page) -> Challenge:
         items=[Item(**it) for it in state.get("items") or []],
         item_urls=list(state.get("item_urls") or []),
         window_box=state.get("window_box"),
+        bg_url=str(state.get("bg_url") or ""),
+        bg_box=state.get("bg_box"),
+        ques_urls=list(state.get("ques_urls") or []),
     )
 
 
@@ -643,6 +662,81 @@ async def click_human(page, tx: float, ty: float) -> None:
 # ═══════════════════════════════════════════════════════════
 
 
+async def _solve_icon_word(page, ch: Challenge) -> tuple[bool, str]:
+    """icon / word 题型：用 gt4_word（RapidOCR + 多尺度多角度形状匹配）求解并点击。
+
+    成功返回 (True, ...)；失败返回 (False, "TEXT_CHALLENGE") 让上层换会话重试。
+    """
+    try:
+        import gt4_word
+    except Exception as e:  # noqa: BLE001
+        logger.warning("gt4_word 不可用: %s", e)
+        return False, "TEXT_CHALLENGE"
+
+    # 等大图和 3 个题目小图加载出来
+    for _ in range(10):
+        if ch.bg_url and len(ch.ques_urls) >= 3:
+            break
+        await asyncio.sleep(0.5)
+        ch = await detect(page)
+    if not ch.bg_url or len(ch.ques_urls) < 3:
+        logger.info("题目图片未加载（bg=%s, ques=%d）", bool(ch.bg_url), len(ch.ques_urls))
+        return False, "TEXT_CHALLENGE"
+
+    import requests
+
+    try:
+        bg_raw = requests.get(ch.bg_url, timeout=20).content
+        q_raws = [requests.get(u, timeout=20).content for u in ch.ques_urls[:3]]
+    except Exception as e:  # noqa: BLE001
+        logger.warning("下载题目图片失败: %s", e)
+        return False, "TEXT_CHALLENGE"
+
+    subtype = "icon" if "/icon/" in ch.bg_url else ("word" if "/word/" in ch.bg_url else "")
+    modes = [subtype] if subtype in ("icon", "word") else []
+
+    pts = None
+    for mode in modes:
+        try:
+            pts = await asyncio.to_thread(
+                gt4_word.solve_from_bytes, bg_raw, q_raws, False, mode
+            )
+            if pts:
+                logger.info("gt4 求解（%s）成功: %s", mode, pts)
+                break
+        except Exception as e:  # noqa: BLE001
+            logger.warning("gt4 求解（%s）失败: %s", mode, e)
+    if not pts:
+        return False, "TEXT_CHALLENGE"
+
+    # 关键：弹窗刚出题时有滑入/缩放动画，之前读到的 bg_box 是动画中的中间态
+    # （实测 x 偏到 800+、尺寸 285x190 而非 300x200），点上去会落到登录表单。
+    # gt4 求解耗时 10s+，弹窗此时早已停稳，重新 detect 取稳定坐标再点。
+    settled = await detect(page)
+    box = settled.bg_box or settled.window_box or ch.bg_box or ch.window_box
+    if not box or box.get("w", 0) < 10:
+        return False, "TEXT_CHALLENGE"
+    for nx, ny in pts:
+        cx = box["x"] + (float(nx) / 10000.0) * box["w"]
+        cy = box["y"] + (float(ny) / 10000.0) * box["h"]
+        await click_human(page, cx, cy)
+        await asyncio.sleep(random.uniform(0.35, 0.8))
+
+    # 点选类题型不会自动提交：选完 3 个目标后必须再点「确定」(.geetest_submit)，
+    # 否则永远停在待提交状态，isReady 不会变 true。
+    await asyncio.sleep(random.uniform(0.3, 0.6))
+    try:
+        sb = await page.locator(".geetest_submit").first.bounding_box(timeout=3000)
+    except Exception:  # noqa: BLE001
+        sb = None
+    if sb and sb.get("width"):
+        await click_human(page, sb["x"] + sb["width"] / 2, sb["y"] + sb["height"] / 2)
+    await asyncio.sleep(2.5)
+    if (await detect(page)).ready:
+        return True, "icon/word 一轮通过"
+    return False, "TEXT_CHALLENGE"
+
+
 async def solve_challenge(page, provider: VLMProvider,
                           max_rounds: int = SOLVE_ROUNDS) -> tuple[bool, str]:
     """在已触发极验的页面上解题，直到 isReady 或失败。
@@ -651,7 +745,16 @@ async def solve_challenge(page, provider: VLMProvider,
         (是否通过, 说明)
     """
     SCREENSHOT_DIR.mkdir(exist_ok=True)
-    # 极验出题后有展开动画，元素 bbox 在 2~3 秒后才稳定（实测 2.5s 后完全正常）。
+    # 先快速判一次题型：图标点选 / 文字点选（都归为 text）走 gt4_word；
+    # 九宫格走 CLIP；其他不支持的类型直接让上层换会话重试。
+    first = await detect(page)
+    if first.kind == "text":
+        ok, msg = await _solve_icon_word(page, first)
+        if ok:
+            return True, msg
+        logger.info("icon/word 求解未通过（%s），换会话重试", msg)
+        return False, "TEXT_CHALLENGE"
+    # 九宫格出题后有展开动画，元素 bbox 在 2~3 秒后才稳定（实测 2.5s 后完全正常）。
     # 过早读取会拿到 bbox=0，导致点击落到左上角。
     await asyncio.sleep(2.5)
     last_msg = "未检测到题目"
@@ -739,21 +842,13 @@ async def solve_challenge(page, provider: VLMProvider,
             logger.warning(last_msg)
 
         elif ch.kind == "text":
-            # CLIP 只解九宫格；文字点选需要 OCR，当前不支持。
-            # 返回可重试标记，上层换一个全新会话再试（题型每次随机，可能换成九宫格）。
-            logger.info("第 %d 轮：遇到文字点选题型，换会话重试", rnd)
+            # 图标点选 / 文字点选：交给 gt4_word 求解；解不出就返回可重试标记，
+            # 上层换一个全新会话再试（题型每次随机，可能换成九宫格）。
+            ok, msg = await _solve_icon_word(page, ch)
+            if ok:
+                return True, f"第 {rnd} 轮通过（{msg}）"
+            logger.info("第 %d 轮：icon/word 求解未通过（%s），换会话重试", rnd, msg)
             return False, "TEXT_CHALLENGE"
-            if not points or not ch.window_box:
-                return False, "文字点选未拿到有效坐标"
-            wb = ch.window_box
-            for nx, ny in points:
-                await click_human(page, wb["x"] + nx * wb["w"], wb["y"] + ny * wb["h"])
-                await asyncio.sleep(random.uniform(0.35, 0.8))
-            await asyncio.sleep(2.5)
-            after = await detect(page)
-            if after.ready:
-                return True, f"第 {rnd} 轮通过（文字点选）"
-            last_msg = f"第 {rnd} 轮文字点选未通过"
 
         elif ch.kind == "slide":
             return False, "遇到滑块题型，本模块未实现（请手动刷新 Cookie）"

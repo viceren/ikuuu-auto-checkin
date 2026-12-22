@@ -66,9 +66,15 @@ jobs:
           # 新 Cookie 回写 IKUUU_COOKIE Secret（需要上面的 actions: write）
           GH_TOKEN: ${{ github.token }}
           IKUUU_AUTO_LOGIN: "1"
-          # 题型随机：遇到文字点选会换会话重试，多给几次机会撞到九宫格
-          IKUUU_LOGIN_ATTEMPTS: "6"
-        timeout-minutes: 15
+          # 题型随机：九宫格 / 图标点选 / 文字点选。九宫格由 CLIP 求解，图标/文字点选
+          # 由 gt4_word 求解；求解失败会换会话重试，多给几次机会
+          IKUUU_LOGIN_ATTEMPTS: "12"
+          # Actions 的美国 IP 属于陌生 IP，站点会要求邮箱 8 位验证码，
+          # 需要邮箱 IMAP 授权码才能自动读取（否则自动登录必然失败）
+          IKUUU_MAIL_AUTHCODE: ${{ secrets.IKUUU_MAIL_AUTHCODE }}
+          IKUUU_MAIL_USER: ${{ secrets.IKUUU_MAIL_USER }}
+          IKUUU_MAIL_HOST: ${{ vars.IKUUU_MAIL_HOST }}
+        timeout-minutes: 30
         run: python checkin.py
 
       - name: 签到失败通知
@@ -88,7 +94,8 @@ jobs:
               '1. **域名是否已更换**（近期高发）→ 运行 `python find_domain.py` 探测最新域名，'
                 + '在仓库 Variables 更新 `IKUUU_BASE_URL`',
               '2. Cookie 已过期（约 7 天失效一次）→ 运行 `python refresh_cookie.py` 刷新并回写 Secret',
-              '3. 网站不可达 / 风控拦截',
+              '3. 自动登录被拦：极验题型/解题失败，或站点要求邮箱验证码 → 确认已配置 `IKUUU_MAIL_AUTHCODE`（IMAP 授权码）',
+              '4. 网站不可达 / 风控拦截',
               '',
               `详情见 [Actions 日志](${runUrl})。`
             ].join('\n');

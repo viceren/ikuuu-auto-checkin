@@ -49,6 +49,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import captcha_solver
+import mail_code
 
 logger = logging.getLogger("auto_login")
 
@@ -101,7 +102,9 @@ GEETEST_STATE_JS = """() => {
 REQUIRED_COOKIE_FIELDS = ("uid", "key", "expire_in")
 
 GEETEST_TIMEOUT = float(os.environ.get("IKUUU_GEETEST_TIMEOUT", "30"))
-LOGIN_ATTEMPTS = int(os.environ.get("IKUUU_LOGIN_ATTEMPTS", "6"))
+# 题型随机：九宫格（CLIP 可解）/ 图标点选 / 文字点选。CLIP 只解九宫格，
+# 撞到其他题型要换一个全新会话重试，所以次数给足（2026-12 实测九宫格约占 1/3）。
+LOGIN_ATTEMPTS = int(os.environ.get("IKUUU_LOGIN_ATTEMPTS", "12"))
 PAGE_TIMEOUT_MS = int(os.environ.get("IKUUU_PAGE_TIMEOUT_MS", "60000"))
 
 DRY_RUN_PASSED = "DRY_RUN_PASSED"
@@ -289,7 +292,8 @@ async def _pass_geetest(page, provider, timeout: float = GEETEST_TIMEOUT) -> str
                     return msg
                 if msg == "TEXT_CHALLENGE":
                     raise LoginFailed(
-                        "遇到文字点选题型（CLIP 暂不支持），换会话重试", retryable=True
+                        "遇到图标点选/文字点选题型（CLIP 仅支持九宫格），换会话重试",
+                        retryable=True,
                     )
                 raise LoginFailed(f"极验解题失败：{msg}", retryable=False)
 
@@ -363,6 +367,62 @@ async def _explain_login_failure(page) -> str:
     return f"登录未进入用户中心（url={page.url}）{('：' + hint[:120]) if hint else ''}"
 
 
+def _mail_config(login_email: str) -> tuple[str, str, str | None]:
+    """读取邮箱 IMAP 配置：授权码、收信邮箱（默认与登录邮箱相同）、可选服务器。"""
+    authcode = (os.environ.get("IKUUU_MAIL_AUTHCODE") or "").strip()
+    user = (os.environ.get("IKUUU_MAIL_USER") or login_email or "").strip()
+    host = (os.environ.get("IKUUU_MAIL_HOST") or "").strip() or None
+    return authcode, user, host
+
+
+async def _wait_logged_in(page, timeout: int = 12) -> bool:
+    """轮询等待跳转到用户中心。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if "/user" in page.url:
+            return True
+        await asyncio.sleep(0.5)
+    return "/user" in page.url
+
+
+async def _needs_email_code(page) -> bool:
+    """判断站点是否要求邮箱 8 位验证码（陌生 IP 登录会触发）。"""
+    try:
+        loc = page.locator('input[name="login-email-code"]')
+        if await loc.count() and await loc.first.is_visible():
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        body = await page.inner_text("body")
+    except Exception:  # noqa: BLE001
+        return False
+    return "验证码" in body and ("邮箱" in body or "邮件" in body)
+
+
+async def _geetest_ready(page) -> bool:
+    try:
+        return bool(await page.evaluate(GEETEST_READY_JS))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _fill_email_code(page, code: str, provider) -> None:
+    """回填邮箱验证码并提交；极验若已被消费则重新过一次。"""
+    sel = 'input[name="login-email-code"]'
+    try:
+        await page.wait_for_selector(sel, state="visible", timeout=10000)
+    except Exception:  # noqa: BLE001
+        pass
+    await _human_click(page, sel)
+    await page.keyboard.type(code, delay=random.randint(80, 140))
+    await asyncio.sleep(random.uniform(0.3, 0.6))
+    if not await _geetest_ready(page):
+        await _pass_geetest(page, provider)
+    await _human_click(page, LOGIN_BTN_SEL)
+
+
 async def _login_once(
     email: str,
     password: str,
@@ -409,20 +469,42 @@ async def _login_once(
             await _type_like_human(page, PASSWORD_SEL, password)
             await asyncio.sleep(random.uniform(0.6, 1.1))
 
-            passed = await _pass_geetest(
-                page, provider or captcha_solver.create_provider()
-            )
+            solver = provider or captcha_solver.create_provider()
+            passed = await _pass_geetest(page, solver)
             if dry_run:
                 return f"{DRY_RUN_PASSED}: {passed}"
 
-            await _human_click(page, LOGIN_BTN_SEL)
-            try:
-                await page.wait_for_url("**/user**", timeout=20000)
-            except Exception:  # noqa: BLE001
-                await asyncio.sleep(2)
+            # 提交前记录邮箱 UID 基线（若配置了 IMAP），之后只认新到的验证码邮件
+            authcode, mail_user, mail_host = _mail_config(email)
+            mail_base = None
+            if authcode:
+                mail_base = await asyncio.to_thread(
+                    mail_code.baseline, mail_user, authcode, mail_host
+                )
 
-            if "/user" not in page.url:
-                raise LoginFailed(await _explain_login_failure(page), retryable=False)
+            await _human_click(page, LOGIN_BTN_SEL)
+            if not await _wait_logged_in(page, timeout=12):
+                if not await _needs_email_code(page):
+                    raise LoginFailed(await _explain_login_failure(page), retryable=False)
+                # 陌生 IP 登录（GitHub Actions 必然如此）：站点要求邮箱 8 位验证码
+                if not authcode:
+                    raise LoginFailed(
+                        "站点要求邮箱验证码（陌生 IP 登录触发）。"
+                        "请配置 IKUUU_MAIL_AUTHCODE（邮箱 IMAP 授权码）",
+                        retryable=False,
+                    )
+                logger.info("站点要求邮箱验证码，正在从 %s 读取...", mail_user)
+                code = await asyncio.to_thread(
+                    mail_code.fetch_code, mail_user, authcode, mail_base, mail_host
+                )
+                if not code:
+                    raise LoginFailed(
+                        f"未能从 {mail_user} 读到 8 位验证码邮件", retryable=False
+                    )
+                logger.info("✓ 已读到邮箱验证码，回填提交")
+                await _fill_email_code(page, code, solver)
+                if not await _wait_logged_in(page, timeout=20):
+                    raise LoginFailed(await _explain_login_failure(page), retryable=False)
 
             cookie_str = _cookies_to_str(await context.cookies(), base_url)
             lowered = cookie_str.lower()
