@@ -487,7 +487,8 @@ async def _login_once(
             await _human_click(page, LOGIN_BTN_SEL)
             if not await _wait_logged_in(page, timeout=12):
                 if not await _needs_email_code(page):
-                    raise LoginFailed(await _explain_login_failure(page), retryable=False)
+                    # 登录被拒可能是极验令牌未被接受等瞬时原因，换会话可重试
+                    raise LoginFailed(await _explain_login_failure(page), retryable=True)
                 # 陌生 IP 登录（GitHub Actions 必然如此）：站点要求邮箱 8 位验证码
                 if not authcode:
                     raise LoginFailed(

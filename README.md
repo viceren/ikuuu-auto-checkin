@@ -84,6 +84,10 @@ python checkin.py
 > 常见邮箱会自动识别 IMAP 服务器，识别不到的用仓库 Variable `IKUUU_MAIL_HOST` 指定。
 >
 > 只配 `IKUUU_COOKIE` 时，行为与以前完全一致：纯 Cookie 签到，过期后在 Actions 里报失败。
+>
+> 可选：再加一个 `GH_PAT` Secret（Fine-grained PAT，本仓库 `Secrets: Read and write` 权限）。
+> Actions 内置的 `github.token` 无权调用 Secrets API（会报 403），不配 `GH_PAT` 时自动登录拿到的新
+> Cookie 只用于当次运行，次日仍需重新自动登录；配了 `GH_PAT` 才会回写到 `IKUUU_COOKIE`。
 
 ### 方式四：半自动刷新 + 自动回写 Secret（最省心）
 

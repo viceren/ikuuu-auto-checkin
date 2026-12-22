@@ -264,6 +264,13 @@ def _persist_cookie(cookie_str: str) -> None:
         logger.info('未回写 GitHub Secret：%s', hint)
         return
 
+    token = (os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN') or '')
+    if token.startswith('ghs_'):
+        # Actions 内置的 installation token 无法访问 Secrets API（403），
+        # 配了 GH_PAT Secret 后工作流会优先注入 GH_PAT，此处才会继续。
+        logger.info('未回写 GitHub Secret：Actions 内置 token 无 Secrets 写权限（配置 GH_PAT Secret 可启用）')
+        return
+
     try:
         ok, message = sync_secret.push_cookie_secret(cookie_str, config)
     except Exception as e:  # noqa: BLE001

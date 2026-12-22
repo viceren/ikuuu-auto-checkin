@@ -63,8 +63,10 @@ jobs:
           # 自动登录兜底：两个 Secret 都配置才启用；未配置时行为与纯 Cookie 签到一致
           IKUUU_EMAIL: ${{ secrets.IKUUU_EMAIL }}
           IKUUU_PASSWORD: ${{ secrets.IKUUU_PASSWORD }}
-          # 新 Cookie 回写 IKUUU_COOKIE Secret（需要上面的 actions: write）
-          GH_TOKEN: ${{ github.token }}
+          # 新 Cookie 回写 IKUUU_COOKIE Secret（需要 actions: write）
+          # 注意：Actions 内置 github.token 无权读写 Secrets（403），
+          # 未配置 GH_PAT 时自动登录仍可用，但新 Cookie 无法落库（次日需重新自动登录）
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
           IKUUU_AUTO_LOGIN: "1"
           # 题型随机：九宫格 / 图标点选 / 文字点选。九宫格由 CLIP 求解，图标/文字点选
           # 由 gt4_word 求解；求解失败会换会话重试，多给几次机会
