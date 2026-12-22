@@ -295,7 +295,9 @@ async def _pass_geetest(page, provider, timeout: float = GEETEST_TIMEOUT) -> str
                         "遇到图标点选/文字点选题型（CLIP 仅支持九宫格），换会话重试",
                         retryable=True,
                     )
-                raise LoginFailed(f"极验解题失败：{msg}", retryable=False)
+                # 未解出/未检测到题目都可能是瞬时状态（弹窗过渡、题型被识别错），
+                # 换一个新会话重试即可；不能因此直接终止整个登录。
+                raise LoginFailed(f"极验解题失败：{msg}", retryable=True)
 
             last_error = state["error"]
 
